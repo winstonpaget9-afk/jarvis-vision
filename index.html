@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#071522">
+<title>JARVIS Vision</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;padding:18px 14px 32px;background:radial-gradient(circle at top,#12364d,#050b14 65%);color:#eaf8ff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:760px;margin:auto}header{text-align:center;padding:12px 0 18px}
+.orb{width:68px;height:68px;border:2px solid #55dcff;border-radius:50%;display:grid;place-items:center;margin:auto auto 10px;color:#9cecff;font-size:27px;box-shadow:0 0 22px #21b9ed77}
+h1{font-size:24px;letter-spacing:5px;margin:0}.sub,.muted{color:#9bbdcb;font-size:13px}
+.panel{background:#0a1724eF;border:1px solid #20516a;border-radius:15px;padding:15px;margin:12px 0}
+.label{font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#79d5f0;margin-bottom:9px}
+.camera{position:relative;background:#02070c;border-radius:10px;overflow:hidden;min-height:180px}
+video{width:100%;display:block;max-height:60vh;object-fit:contain}
+canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.controls{display:flex;gap:9px;flex-wrap:wrap;margin-top:12px}
+button{border:1px solid #48c9ee;background:#0c3850;color:#f0fbff;border-radius:10px;padding:12px 14px;font-size:15px;font-weight:650}
+button.primary{background:#087da6}button:disabled{opacity:.45}
+.status{min-height:22px;color:#a6e5f5;font-size:14px}
+#summary{line-height:1.5}ul{line-height:1.8;padding-left:22px}
+input{width:100%;padding:12px;margin:7px 0;background:#07121d;color:white;border:1px solid #39728c;border-radius:9px;font-size:16px}
+.small{font-size:12px;line-height:1.5;color:#a8bdc9}
+.hidden{display:none}.profile{border-top:1px solid #24485a;margin-top:12px;padding-top:12px}
+</style>
+</head>
+<body><main>
+<header><div class="orb">J</div><h1>J.A.R.V.I.S.</h1><div class="sub">VISION SYSTEM · PROTOTYPE 02</div></header>
+
+<section class="panel">
+<div class="label">Live camera</div>
+<p class="small">Tap Start camera and allow Safari to use the camera. Keep this page open while scanning.</p>
+<div class="camera"><video id="video" autoplay muted playsinline></video><canvas id="overlay"></canvas></div>
+<div class="controls">
+<button class="primary" id="start">Start camera</button>
+<button id="stop" disabled>Stop camera</button>
+<button id="voice" disabled>Voice: on</button>
+</div>
+<p class="status" id="status" aria-live="polite">System idle.</p>
+</section>
+
+<section class="panel">
+<div class="label">What I can see</div>
+<div id="summary">Waiting for camera.</div>
+<ul id="detections"></ul>
+<div id="personArea" class="hidden">
+<p id="personMessage">A person is in view.</p>
+<button id="identify">Add person's details</button>
+</div>
+<div id="profileArea" class="profile hidden">
+<p class="small">Only enter details the person has told you and agreed to share. JARVIS cannot identify someone from their face or guess their country.</p>
+<label for="personName">Name</label><input id="personName" maxlength="50" placeholder="Their name">
+<label for="personCountry">Country (optional, told to you by them)</label><input id="personCountry" maxlength="50" placeholder="Country">
+<div class="controls"><button class="primary" id="saveProfile">Save on this device</button><button id="cancelProfile">Cancel</button></div>
+<p id="savedProfile" class="small"></p>
+</div>
+</section>
+
+<section class="panel">
+<div class="label">Privacy and limits</div>
+<p class="small">This prototype detects general objects and whether a person is present. It does not recognise faces, identify strangers, or work out someone's name, nationality or country from appearance. Do not use it to decide whether a situation is safe. Camera frames are processed in this browser and are not saved by this page. The AI model is downloaded from the internet.</p>
+</section>
+</main>
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const video=$('video'), canvas=$('overlay'), ctx=canvas.getContext('2d');
+let stream=null, model=null, running=false, voiceOn=true, loopBusy=false;
+let personWasVisible=false, lastSpeech='', lastSpeechAt=0, speechReady=false;
+
+function setStatus(message){$('status').textContent=message}
+function speak(message, force=false){
+  if(!voiceOn || !('speechSynthesis' in window)) return;
+  const now=Date.now();
+  if(!force && (message===lastSpeech && now-lastSpeechAt<10000)) return;
+  lastSpeech=message;lastSpeechAt=now;
+  window.speechSynthesis.cancel();
+  const u=new SpeechSynthesisUtterance(message);u.rate=.94;u.pitch=.9;
+  window.speechSynthesis.speak(u);
+}
+function loadScript(src){
+ return new Promise((resolve,reject)=>{
+  const s=document.createElement('script');s.src=src;s.async=true;
+  s.onload=resolve;s.onerror=()=>reject(new Error('Could not download the AI model files. Check your internet connection and try again.'));
+  document.head.appendChild(s);
+ });
+}
+async function loadModel(){
+ if(model)return model;
+ setStatus('Loading AI object detector…');
+ if(!window.tf || !window.cocoSsd){
+  await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js');
+  await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+ }
+ model=await window.cocoSsd.load({base:'lite_mobilenet_v2'});
+ return model;
+}
+function resizeCanvas(){
+ if(!video.videoWidth)return;
+ if(canvas.width!==video.videoWidth||canvas.height!==video.videoHeight){
+  canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+ }
+}
+function explainCameraError(err){
+ if(!window.isSecureContext)return 'Camera blocked: open this GitHub Pages site using its https:// address.';
+ if(err.name==='NotAllowedError'||err.name==='PermissionDeniedError')return 'Camera permission was denied. In iPad Settings, open Safari > Camera and choose Allow, then reload this page.';
+ if(err.name==='NotFoundError'||err.name==='DevicesNotFoundError')return 'No camera was found on this device.';
+ if(err.name==='NotReadableError'||err.name==='TrackStartError')return 'The camera may be in use by another app. Close other camera apps and try again.';
+ if(err.name==='OverconstrainedError')return 'The requested camera is unavailable. Try again.';
+ return 'Camera could not start: '+(err.message||err.name||'unknown error');
+}
+async function startCamera(){
+ $('start').disabled=true;
+ try{
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('This browser does not provide camera access. Open the HTTPS site in Safari.');
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+  video.srcObject=stream;
+  await new Promise((resolve,reject)=>{
+   if(video.readyState>=2){resolve();return}
+   video.onloadedmetadata=()=>resolve();
+   video.onerror=()=>reject(new Error('The camera preview could not load.'));
+  });
+  await video.play();
+  resizeCanvas();
+  setStatus('Camera is on. Loading the object detector…');
+  await loadModel();
+  running=true;$('stop').disabled=false;$('voice').disabled=false;
+  setStatus('JARVIS online. Scanning now.');
+  speak('JARVIS vision online. I can see through the camera.',true);
+  detectLoop();
+ }catch(err){
+  console.error(err);
+  if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}
+  video.srcObject=null;
+  $('start').disabled=false;
+  setStatus(explainCameraError(err));
+ }
+}
+function stopCamera(){
+ running=false;
+ if(stream)stream.getTracks().forEach(t=>t.stop());
+ stream=null;video.srcObject=null;
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+ $('stop').disabled=true;$('start').disabled=false;
+ $('voice').disabled=true;setStatus('Camera stopped.');
+ $('summary').textContent='No live scan running.';$('detections').innerHTML='';
+ $('personArea').classList.add('hidden');$('profileArea').classList.add('hidden');
+ if('speechSynthesis'in window)window.speechSynthesis.cancel();
+}
+async function detectLoop(){
+ if(!running||loopBusy)return;
+ loopBusy=true;
+ try{
+  if(video.readyState>=2){
+   resizeCanvas();
+   const predictions=await model.detect(video);
+   ctx.clearRect(0,0,canvas.width,canvas.height);
+   const visible=predictions.filter(p=>p.score>=.55);
+   visible.forEach(p=>{
+    const [x,y,w,h]=p.bbox;
+    ctx.strokeStyle='#55e5ff';ctx.lineWidth=Math.max(2,canvas.width/320);ctx.strokeRect(x,y,w,h);
+    const label=`${p.class} ${Math.round(p.score*100)}%`;
+    ctx.font=`${Math.max(14,canvas.width/38)}px sans-serif`;
+    const tw=ctx.measureText(label).width;
+    ctx.fillStyle='#063044';ctx.fillRect(x,Math.max(0,y-25),tw+12,25);
+    ctx.fillStyle='#e9fbff';ctx.fillText(label,x+6,Math.max(18,y-7));
+   });
+   const names=[...new Set(visible.map(p=>p.class))];
+   if(names.length){
+    $('summary').textContent='I can see: '+names.join(', ')+'.';
+    $('detections').innerHTML=visible.slice(0,8).map(p=>`<li>${p.class} — ${Math.round(p.score*100)}% confidence</li>`).join('');
+   }else{
+    $('summary').textContent='Nothing recognised clearly right now.';$('detections').innerHTML='';
+   }
+   const personVisible=visible.some(p=>p.class==='person');
+   $('personArea').classList.toggle('hidden',!personVisible);
+   if(personVisible&&!personWasVisible)speak('I can see a person.',true);
+   personWasVisible=personVisible;
+  }
+ }catch(err){console.error(err);setStatus('The detector had a problem. Try stopping and starting the camera.')}
+ finally{loopBusy=false;if(running)setTimeout(detectLoop,700)}
+}
+$('start').addEventListener('click',()=>{
+ if('speechSynthesis'in window){window.speechSynthesis.cancel();speechReady=true}
+ startCamera();
+});
+$('stop').addEventListener('click',stopCamera);
+$('voice').addEventListener('click',()=>{
+ voiceOn=!voiceOn;$('voice').textContent='Voice: '+(voiceOn?'on':'off');
+ if(!voiceOn&&'speechSynthesis'in window)window.speechSynthesis.cancel();
+ if(voiceOn)speak('Voice feedback enabled.',true);
+});
+$('identify').addEventListener('click',()=>{
+ $('profileArea').classList.remove('hidden');$('personName').focus();
+});
+$('cancelProfile').addEventListener('click',()=> $('profileArea').classList.add('hidden'));
+$('saveProfile').addEventListener('click',()=>{
+ const name=$('personName').value.trim(),country=$('personCountry').value.trim();
+ if(!name){$('savedProfile').textContent='Please enter the name they gave you.';return}
+ const details=country?`${name}, from ${country}`:name;
+ $('savedProfile').textContent=`Saved for this session: ${details}.`;
+ speak(`Thanks. I have the details you entered for ${name}.`,true);
+ $('profileArea').classList.add('hidden');
+});
+window.addEventListener('pagehide',stopCamera);
+})();
+</script>
+</body></html>
